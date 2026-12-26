@@ -1,6 +1,6 @@
 # Basic Python ANC (Active Noise Cancellation) Prototype
 
-This is a simple, real-time Active Noise Cancellation prototype written in Python. It uses the `sounddevice`, `numpy`, and `scipy` libraries to capture audio, process it, and output an "anti-noise" signal.
+This is a simple, real-time Active Noise Cancellation prototype written in Python. It uses the `sounddevice` and `numpy` libraries to capture audio, process it, and output an "anti-noise" signal.
 
 This implementation uses the Block Least Mean Squares (LMS) algorithm, an efficient method for adaptive filtering.
 
@@ -30,9 +30,11 @@ This script attempts to do this using a Block Least Mean Squares (LMS) adaptive 
 
 1.  Callback: The `stable_lms_callback` function is the "engine." It runs every time the sound card has a new chunk (or "block") of audio.
 2.  Input: It gets the latest block of noise from the microphone (`indata`).
-3.  Predict: It uses its current "filter" (`w`) to make a *best guess* of what the noise sounds like. This guess is the signal `y`.
-4.  Output: It immediately sends the *opposite* of its guess (`-y`) to the speakers (`outdata`). This is the anti-noise.
-5.  Learn: This is the "LMS" part. The script calculates its "error" (`e = d - y`), which is the leftover sound it *failed* to cancel. It uses this error to update its filter (`w`) so that its guess for the *next* block of sound will be better.
+3.  Learn: The answer to a sound is only heard a moment after the microphone picked it up (the block length plus the sound card's delay, usually 50 ms or more). So the script checks how well its current "filter" (`w`) would have predicted this block from sound that is older by exactly that delay. The difference, the "error" (`e`), is used to update the filter. This is the "LMS" part.
+4.  Predict: With the updated filter it makes a *best guess* (`y`) of what the noise will sound like at the moment the speaker plays.
+5.  Output: It sends the *opposite* of its guess (`-y`) to the speakers (`outdata`). This is the anti-noise.
+
+Because it has to predict, it can only cancel steady sounds such as hum or a fan. Speech, clicks and hiss cannot be predicted, and the filter stays quiet for them.
 
 It is "adaptive" because it is constantly learning and changing its filter `w` to match the incoming noise.
 
@@ -42,13 +44,17 @@ It is "adaptive" because it is constantly learning and changing its filter `w` t
 
 This script is a very simple prototype and has a known, fundamental limitation.
 
-Observation:
-When testing with a Scarlett 2i2 as input and a wired speaker as output, the script does not produce silence. Instead, it tends to generate a loud, unstable noise. This noise sometimes *feels* like it's canceling some frequencies, but it's mostly equivalent to adding loud white noise to the room.
+Observation (first version):
+When testing with a Scarlett 2i2 as input and a wired speaker as output, the script did not produce silence. Instead, it tended to generate a loud, unstable noise, mostly equivalent to adding loud white noise to the room.
 
-Why is this happening?
-The current algorithm (`e = d - y`) is *too* simple. It assumes the "error" it hears at the microphone is just `Original Noise - AntiNoise`.
+Two causes were in the script itself and are fixed:
+- The filter update used the samples in reverse order, so the filter learned the wrong thing. Its step size also ignored how loud the input was.
+- The filter copied the *current* sound, but the copy is played much later and no longer lines up with it.
 
-In reality, the anti-noise (`-y`) leaves the speaker and *travels through the air* before it gets back to the microphone. This path (from speaker to mic) is called the "secondary path." The algorithm isn't accounting for this delay and change in the sound. It's hearing its *own* anti-noise as part of the "error," creating an unstable feedback loop.
+In a computer simulation (120 Hz hum with harmonics), the first version made the hum 7 to 19 dB louder. This version makes it about 30 dB quieter when the microphone does not hear the speaker, and 5 to 12 dB quieter when it does. **It has not been measured on real hardware yet.**
+
+What remains:
+The anti-noise (`-y`) leaves the speaker and *travels through the air* back to the microphone. This path is called the "secondary path." The algorithm isn't accounting for it, so it hears its *own* anti-noise as part of the noise. Keeping the speaker away from the microphone helps.
 
 ---
 

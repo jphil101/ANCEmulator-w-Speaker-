@@ -1,6 +1,5 @@
 import sounddevice as sd
 import numpy as np
-from scipy.signal import lfilter
 import time
 
 # --- Configuration ---
@@ -18,8 +17,9 @@ BLOCK_SIZE = 2048       # A balanced block size for good performance
 LATENCY = 'low'        
 # --- Adaptive Filter Parameters (Tunable) ---
 FILTER_LENGTH = 512
-# A conservative step size is best to start with.
-STEP_SIZE = 0.2
+# How fast the filter learns, as a fraction of the largest stable step (keep it between 0 and 1).
+# It is scaled by the loudness of the input, so the same value works for quiet and loud noise.
+STEP_SIZE = 0.5
 
 # --- Safety ---
 # Hard ceiling on the anti-noise sent to the speaker (1.0 = full scale).
@@ -28,42 +28,50 @@ STEP_SIZE = 0.2
 OUTPUT_LIMIT = 0.25
 
 # --- Global State ---
-w = np.zeros(FILTER_LENGTH)
-zi = np.zeros(FILTER_LENGTH - 1)
-overlap = np.zeros(FILTER_LENGTH - 1)
+w = np.zeros(FILTER_LENGTH)     # w[0] weighs the newest sample
+history = np.zeros(0)           # recent microphone samples, oldest first
+delay = None                    # samples between recording a sound and the speaker answering it
 
-def stable_lms_callback(indata, outdata, frames, time, status):
+def as_frames(samples, count):
+    """The last `count` windows of FILTER_LENGTH samples, each with its newest sample first."""
+    windows = np.lib.stride_tricks.sliding_window_view(samples, FILTER_LENGTH)
+    return windows[-count:, ::-1]
+
+def stable_lms_callback(indata, outdata, frames, time_info, status):
     """
     This callback uses the efficient Block LMS algorithm for stable performance.
+
+    Whatever is sent out now is only heard `delay` samples after the newest sample was
+    recorded. So the filter learns to predict the noise that far ahead: steady sounds (hum,
+    fans) can be predicted, random sounds (hiss, speech) cannot.
     """
-    global w, zi, overlap
+    global w, history, delay
 
     if status:
         print(status)
 
-    d_block = indata.flatten()
-    d = np.concatenate((overlap, d_block))
-    overlap = d[- (FILTER_LENGTH - 1):]
+    if delay is None:
+        # The sound card reports when the block was recorded and when the answer will be played
+        round_trip = time_info.outputBufferDacTime - time_info.inputBufferAdcTime if time_info else 0
+        delay = max(frames, int(round(round_trip * SAMPLE_RATE)))
+        history = np.zeros(FILTER_LENGTH + delay + frames)
 
-    # 1. Generate the anti-noise signal
-    y, zf = lfilter(w, 1.0, d, zi=zi)
-    zi = zf
+    d_block = indata[:, 0].astype(float)
+    history = np.concatenate((history[frames:], d_block))
 
-    # 2. Simulate the error signal
-    e = d - y
-    
-    # 3. Update the filter weights using the Block LMS algorithm
-    num_frames = len(d_block)
-    strides = (d.strides[0], d.strides[0])
-    shape = (num_frames, FILTER_LENGTH)
-    x_frames = np.lib.stride_tricks.as_strided(d, shape=shape, strides=strides)
+    # 1. What the filter would have predicted for this block, from sound `delay` samples older
+    x_frames = as_frames(history[:-delay], frames)
+    e = d_block - x_frames @ w
 
-    gradient = np.dot(x_frames.T, e[FILTER_LENGTH - 1:])
-    w += (STEP_SIZE / num_frames) * gradient
-    np.clip(w, -2.0, 2.0, out=w)
+    # 2. Update the filter weights using the Block LMS algorithm, normalised by the input power
+    power = np.sum(x_frames ** 2)
+    if power > 1e-6 * frames:
+        w += STEP_SIZE * (x_frames.T @ e) / power
 
-    # Send the anti-noise to the output, hard-limited for speaker/hearing safety
-    out = np.clip(-y[FILTER_LENGTH - 1:], -OUTPUT_LIMIT, OUTPUT_LIMIT)
+    # 3. Predict the noise at the moment this output is heard, and send its opposite,
+    #    hard-limited for speaker/hearing safety
+    y = as_frames(history, frames) @ w
+    out = np.clip(-y, -OUTPUT_LIMIT, OUTPUT_LIMIT)
     outdata[:] = out.reshape(-1, 1)
 
 
